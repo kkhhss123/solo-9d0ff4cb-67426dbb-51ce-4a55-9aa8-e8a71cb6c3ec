@@ -143,9 +143,47 @@ def main() -> int:
         after["pending_ops"],
     )
 
+    step("retry the batch: delete 1006 applies (export C still pins it)")
+    r = replay()
+    print("replay applied:", r["applied"], "| revoked:", r["revoked_exports"])
+    _, state = call("GET", "/state")
+    print("retained deleted:", [d["id"] for d in state["retained_deleted_readings"]])
+
+    step("primary re-sends delete 1006 (still retained for export C) + insert 1008")
+    ingest(delete(1006), insert(1008, -26.2))
+    r = replay()
+    print("replay applied:", r["applied"], "| watermark now:", r["applied_seq"])
+    print("C still pageable:", export_probe(c["export_id"]))
+    print("point view:", [i["id"] for i in call("GET", f"/points/{POINT}/readings?limit=100")[1]["items"]])
+
+    step("primary re-sends delete 1004 (row already GC'd after export B was revoked) + insert 1009")
+    ingest(delete(1004), insert(1009, -27.1))
+    r = replay()
+    # the duplicate delete only moves the watermark; the new insert still lands
+    print("replay applied:", r["applied"], "| watermark now:", r["applied_seq"])
+    print("point view:", [i["id"] for i in call("GET", f"/points/{POINT}/readings?limit=100")[1]["items"]])
+
+    step("delete of an id that never had a replayed insert -> 409, whole batch rolls back")
+    _, before = call("GET", "/state")
+    before_points = call("GET", f"/points/{POINT}/readings?limit=100")[1]
+    ingest(delete(9999), insert(1010, -28.0))
+    status, detail = call("POST", "/replay", {})
+    print("replay status:", status, "detail:", detail)
+    _, after = call("GET", "/state")
+    print(
+        "watermark unchanged:",
+        before["applied_seq"] == after["applied_seq"],
+        "| pending stays:",
+        after["pending_ops"],
+        "| applied_deletes journal unchanged:",
+        before["applied_deletes_count"] == after["applied_deletes_count"],
+    )
+    print("readings unchanged:", call("GET", f"/points/{POINT}/readings?limit=100")[1] == before_points)
+
     step("final report")
     _, state = call("GET", "/state")
     print("applied_seq:", state["applied_seq"], "| pending:", state["pending_ops"])
+    print("applied deletes journal size:", state["applied_deletes_count"])
     print(
         "retained deleted readings:",
         [(d["id"], d["pinned_by"]) for d in state["retained_deleted_readings"]],

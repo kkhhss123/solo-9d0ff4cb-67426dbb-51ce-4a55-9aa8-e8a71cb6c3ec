@@ -229,3 +229,154 @@ def test_export_only_sees_applied_state(client):
 def test_httpx_client_smoke():
     # ensure the pinned httpx/starlette test stack is importable for the harness
     assert httpx.__version__
+
+
+# --------------------------------------------------------------------------
+# Re-sent deletes: the primary may repeat a delete whose insert the replica
+# already applied, even after the replica's row has been GC'd.  Such a delete
+# only moves the watermark; later commits in the same batch keep applying.
+# --------------------------------------------------------------------------
+
+
+def test_resent_delete_after_gc_advances_watermark_and_later_insert_lands(client):
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 2.0), insert(3, "P1", 3.0))
+    client.post("/replay", json={})
+    # no export pins the reading, so this delete physically removes its row
+    ingest(client, delete(2))
+    client.post("/replay", json={})
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 3]
+
+    # primary re-sends the same delete, followed by a brand-new insert
+    ingest(client, delete(2), insert(4, "P1", 4.0))
+    r = client.post("/replay", json={})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["applied"] == 2 and body["revoked_exports"] == []
+    state = client.get("/state").json()
+    assert state["pending_ops"] == 0
+    assert state["applied_deletes_count"] == 1
+    # the previously stuck insert is now visible
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [1, 3, 4]
+
+
+def test_resent_delete_while_retained_for_export_is_still_pageable(client):
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 2.0))
+    client.post("/replay", json={})
+    export = client.post("/exports", json={"point": "P1"}).json()
+
+    # first delete keeps a tombstone because the export still pins reading 1
+    ingest(client, delete(1), insert(3, "P1", 3.0))
+    client.post("/replay", json={})
+    assert client.get("/state").json()["retained_deleted_count"] == 1
+
+    # a second (duplicate) delete for the same id, then another insert
+    ingest(client, delete(1), insert(4, "P1", 4.0))
+    r = client.post("/replay", json={})
+    assert r.status_code == 200 and r.json()["applied"] == 2
+    assert client.get("/state").json()["pending_ops"] == 0
+    # the export keeps paging its original snapshot, reading 1 included
+    page = client.get(f"/exports/{export['export_id']}/readings").json()
+    assert [i["id"] for i in page["items"]] == [1, 2]
+    assert page["items"][0]["presently_deleted"] is True
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [2, 3, 4]
+
+
+def test_resent_delete_and_insert_in_one_batch_without_prior_replay(client):
+    # "same batch, delete first then the re-sent delete" also counts: delete of
+    # an existing row, a duplicate delete for it, and the next insert together
+    ingest(client, insert(1, "P1", 1.0))
+    client.post("/replay", json={})
+    ingest(client, delete(1), delete(1), insert(2, "P1", 2.0))
+    r = client.post("/replay", json={})
+    assert r.status_code == 200
+    assert r.json()["applied"] == 3
+    state = client.get("/state").json()
+    assert state["pending_ops"] == 0 and state["applied_deletes_count"] == 1
+    assert [i["id"] for i in client.get("/points/P1/readings").json()["items"]] == [2]
+
+
+def test_delete_never_preceded_by_replayed_insert_rolls_back_whole_batch(client):
+    # reading 99's insert exists *later* in the oplog but has never been
+    # replayed: the delete must still fail and roll back the entire batch
+    ingest(client, insert(1, "P1", 1.0), insert(2, "P1", 2.0))
+    client.post("/replay", json={})
+    export = client.post("/exports", json={"point": "P1"}).json()
+    before_state = client.get("/state").json()
+    before_page = client.get(f"/exports/{export['export_id']}/readings").json()
+    before_points = client.get("/points/P1/readings").json()
+
+    ingest(client, delete(1), delete(99), insert(3, "P1", 3.0), insert(99, "P1", 9.9))
+    r = client.post("/replay", json={})
+    assert r.status_code == 409
+    detail = r.json()["detail"]
+    assert detail["error"] == "replay_failed"
+    assert detail["seq"] == before_state["applied_seq"] + 2
+    assert detail["rolled_back"] is True
+
+    after_state = client.get("/state").json()
+    # watermark, readings, exports/pins and the delete journal all roll back
+    assert after_state["applied_seq"] == before_state["applied_seq"]
+    assert after_state["exports"] == before_state["exports"]
+    assert after_state["retained_deleted_readings"] == before_state["retained_deleted_readings"]
+    assert after_state["applied_deletes_count"] == before_state["applied_deletes_count"]
+    assert client.get("/points/P1/readings").json() == before_points
+    assert client.get(f"/exports/{export['export_id']}/readings").json() == before_page
+    # nothing was consumed; retrying without the bad op applies the good ones
+    assert after_state["pending_ops"] == 4
+
+
+def test_delete_journal_survives_restart(tmp_path):
+    from app.db import Store
+
+    db_path = str(tmp_path / "replica.db")
+    store = Store(db_path, retention_limit=2)
+    store.ingest([insert(1, "P1", 1.0), insert(2, "P1", 2.0)])
+    store.replay()
+    store.ingest([delete(2)])  # GC'd immediately: no export ever pinned it
+    store.replay()
+    store.close()
+
+    # simulate a service restart against the same on-disk database
+    restarted = Store(db_path, retention_limit=2)
+    restarted.ingest([delete(2), insert(3, "P1", 3.0)])
+    result = restarted.replay()
+    assert result["applied"] == 2
+    assert [i["id"] for i in restarted.point_readings("P1")["items"]] == [1, 3]
+    restarted.close()
+
+
+def test_old_database_without_journal_is_backfilled_on_upgrade(tmp_path):
+    import sqlite3
+
+    from app.db import Store
+
+    db_path = str(tmp_path / "legacy.db")
+    store = Store(db_path, retention_limit=2)
+    store.ingest([insert(1, "P1", 1.0), insert(2, "P1", 2.0)])
+    store.replay()
+    store.ingest([delete(1), delete(2)])
+    store.replay()
+    store.close()
+
+    # emulate the previous schema version: drop the journal table entirely
+    conn = sqlite3.connect(db_path)
+    conn.execute("DROP TABLE applied_deletes")
+    conn.commit()
+    conn.close()
+
+    upgraded = Store(db_path, retention_limit=2)
+    # journal reconstructed from the immutable oplog up to the old watermark
+    journaled = {
+        row[0]: row[1]
+        for row in upgraded.conn.execute(
+            "SELECT reading_id, last_delete_seq FROM applied_deletes"
+        ).fetchall()
+    }
+    assert journaled == {1: 3, 2: 4}
+    # re-sent deletes for the GC'd readings now replay instead of erroring
+    upgraded.ingest([delete(1), delete(2), insert(3, "P1", 3.0)])
+    result = upgraded.replay()
+    assert result["applied"] == 3
+    assert upgraded.pending_ops() == 0
+    assert [i["id"] for i in upgraded.point_readings("P1")["items"]] == [3]
+    upgraded.close()

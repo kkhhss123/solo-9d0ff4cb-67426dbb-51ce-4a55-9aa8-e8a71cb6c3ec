@@ -61,6 +61,17 @@ CREATE TABLE IF NOT EXISTS export_pins (
     PRIMARY KEY (export_id, reading_id)
 );
 CREATE INDEX IF NOT EXISTS idx_pins_reading ON export_pins(reading_id);
+
+-- Durable journal of deletes that have actually been applied.  A reading row
+-- may be gone (GC'd) or retained as a tombstone, but the primary can re-send
+-- the same delete afterwards; the journal lets such a re-sent delete be
+-- recognised as already executed instead of failing as "unknown".  Rows live
+-- longer than the readings they describe, so the decision survives GC,
+-- service restarts and old-DB upgrades.
+CREATE TABLE IF NOT EXISTS applied_deletes (
+    reading_id     INTEGER PRIMARY KEY,
+    last_delete_seq INTEGER NOT NULL
+);
 """
 
 
@@ -121,6 +132,30 @@ class Store:
         with self._lock:
             self.conn.executescript(SCHEMA)
             self.conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('applied_seq', '0')")
+            self._backfill_applied_deletes()
+
+    def _backfill_applied_deletes(self) -> None:
+        """Reconstruct the applied-delete journal for databases created by an
+        older version that had no such table.
+
+        The oplog itself is immutable and retains every committed delete, and
+        the old watermark already marks how far replay had progressed, so any
+        delete at or below the watermark was applied even if its reading row
+        has since been GC'd.  Idempotent: a no-op once the journal is complete.
+        """
+        applied = int(
+            self.conn.execute(
+                "SELECT value FROM meta WHERE key = 'applied_seq'"
+            ).fetchone()["value"]
+        )
+        self.conn.execute(
+            "INSERT OR IGNORE INTO applied_deletes(reading_id, last_delete_seq) "
+            "SELECT reading_id, MAX(seq) "
+            "FROM oplog "
+            "WHERE op = 'delete' AND seq <= ? "
+            "GROUP BY reading_id",
+            (applied,),
+        )
 
     # ------------------------------------------------------------------ utils
 
@@ -273,15 +308,31 @@ class Store:
             "SELECT status FROM readings WHERE id = ?", (reading_id,)
         ).fetchone()
         if current is None:
-            raise ReplayFailure(
-                int(row["seq"]), f"delete of unknown reading {reading_id}"
-            )
+            # The reading row is gone.  If its delete was applied before (the
+            # row was GC'd after retention cleanup, or this is an old database
+            # upgraded via backfill), the primary re-sending the same delete is
+            # a duplicate: only the watermark moves, and later commits keep
+            # applying.  If this id has never had an insert replayed -- even if
+            # a later oplog entry inserts it -- the log is invalid and the
+            # whole batch rolls back.
+            journaled = cur.execute(
+                "SELECT 1 FROM applied_deletes WHERE reading_id = ?", (reading_id,)
+            ).fetchone()
+            if journaled is None:
+                raise ReplayFailure(
+                    int(row["seq"]),
+                    f"delete of reading {reading_id} has no replayed insert",
+                )
+            self._record_delete(cur, reading_id, int(row["seq"]))
+            return
         if current["status"] == "deleted":
-            # Already retained for exports; a repeated delete is a no-op.
+            # Already retained for exports; a repeated delete is a no-op on the
+            # row but still advances the durable delete journal.
             cur.execute(
                 "UPDATE readings SET last_seq = MAX(last_seq, ?) WHERE id = ?",
                 (row["seq"], reading_id),
             )
+            self._record_delete(cur, reading_id, int(row["seq"]))
             return
 
         pinned = cur.execute(
@@ -297,6 +348,23 @@ class Store:
         else:
             # No export needs it: delete immediately, no retention pressure.
             cur.execute("DELETE FROM readings WHERE id = ?", (reading_id,))
+        self._record_delete(cur, reading_id, int(row["seq"]))
+
+    def _record_delete(
+        self, cur: sqlite3.Cursor, reading_id: int, delete_seq: int
+    ) -> None:
+        """Durably remember that ``reading_id``'s delete has been applied.
+
+        Survives the row being GC'd and the process restarting, so a later
+        re-sent delete with the same id is treated as a duplicate.
+        """
+        cur.execute(
+            "INSERT INTO applied_deletes(reading_id, last_delete_seq) "
+            "VALUES(?, ?) "
+            "ON CONFLICT(reading_id) DO UPDATE SET "
+            "last_delete_seq = MAX(last_delete_seq, excluded.last_delete_seq)",
+            (reading_id, delete_seq),
+        )
 
     def _enforce_retention(self, cur: sqlite3.Cursor) -> list[dict[str, Any]]:
         """Keep at most ``retention_limit`` distinct deleted readings.
@@ -496,6 +564,9 @@ class Store:
             pending = int(
                 self.conn.execute("SELECT COUNT(*) AS n FROM oplog WHERE seq > ?", (applied,)).fetchone()["n"]
             )
+            applied_deletes = int(
+                self.conn.execute("SELECT COUNT(*) AS n FROM applied_deletes").fetchone()["n"]
+            )
             deleted = self.conn.execute(
                 "SELECT id, point, value FROM readings WHERE status = 'deleted' ORDER BY id"
             ).fetchall()
@@ -526,5 +597,6 @@ class Store:
             "retention_limit": self.retention_limit,
             "retained_deleted_readings": retained,
             "retained_deleted_count": len(retained),
+            "applied_deletes_count": applied_deletes,
             "exports": exports,
         }
